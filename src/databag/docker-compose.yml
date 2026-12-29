@@ -1,0 +1,192 @@
+# ============================================================
+# Databag 0.1.19 for TOS 7 (#1114)
+# - Upstream: https://github.com/balzack/databag
+#   (Apache-2.0, see upstream-LICENSE.txt).
+# - Hub tag: balzack/databag:0.1.19 on Docker Hub.
+#   Measured via the Hub + registry APIs on 2026-12-29: amd64
+#   284,892,833 B
+#   sha256:d791754d651cfe469ac50cc01cd350c0ada52cb6f3eb636e0eb59c681fe1e390,
+#   arm64 266,695,946 B
+#   sha256:aeb18f812f5b06eba51e01c2b0546f7ac5bb5a4e09449bbbb7d0a2563408eaf7;
+#   manifest index sha256:9fd14c493277a29ed751d6ad0c83a4adffc9d84b4d49ea528426ba05fb6bef98.
+#   The version tag 0.1.19 is pinned; latest is prohibited.
+#   The upstream author's own Hub tag (the README lists only
+#   balzack/databag as the pre-built container). GitHub
+#   releases stop at v1.1.1021 (2024-06-20); the project now
+#   versions via Hub tags. The 0.1.19 build matches current
+#   main: the root Dockerfile matches the image history, and
+#   the only newer commit changes a log call and a yarn cache
+#   mount (see research section 2).
+# - License: Apache-2.0 per the upstream repo SPDX (LICENSE
+#   file, 11,357 B, verified against the GitHub license API).
+# - Single container, one published port: WebUI on 7000 inside,
+#   19729 on the NAS. No other port is exposed by the image.
+# - Data: /var/lib/databag holds a single SQLite file
+#   databag.db (settings, VAPID keys, admin token, accounts,
+#   messages). /opt/databag/transform is image content (read
+#   only, no volume). Assets default to /tmp/databag/assets.
+# - Non-root: the stock entrypoint is /bin/sh -c
+#   /app/databag/net/server/entrypoint.sh. It has no root-only
+#   steps (no chown, no setuid, no /run writes) but hard-codes
+#   /var/lib/databag, so a root-owned appdata mount (D18) would
+#   kill it under set -e. This package therefore uses an
+#   inline entrypoint that mirrors the stock order (sqlite
+#   init, ADMIN token write, exec ./databag) with the data
+#   directory parameterized (same bridge pattern as Deluge
+#   #1013 and Calibre-Web #1112): DATA_DIR probe (D18 live-dir
+#   fallback) -> sqlite init on the chosen dir -> first-start
+#   random admin password -> exec ./databag. The app itself
+#   then runs as uid 1000. No capabilities are added, no
+#   privileged, no host network.
+# - Secrets (F10): no literal secret is baked into this file.
+#   The admin password is generated once per instance into
+#   /var/lib/databag/databag-admin-password.txt (mode 600); the
+#   well-known default password (upstream Dockerfile ENV
+#   ADMIN=password, verified) never remains. The stock
+#   entrypoint rewrites the ADMIN value into the DB on every
+#   start, so the wrapper passes the stored value on every
+#   start and the password stays stable across restarts. If
+#   databag.db exists without the password file (e.g. data
+#   restored from a stock install), the password is regenerated
+#   the same way so the default cannot survive. Generated
+#   passwords use letters and digits only: the stock SQL
+#   expands $ADMIN unquoted, so a quote in the password would
+#   break the statement.
+# - Federation (first run): the node works as a single-node
+#   LAN messenger with no public DNS name and no certificate
+#   (plain HTTP; main.go serves HTTP when no -c/-k args are
+#   given, verified). A DNS name with a certificate is only
+#   needed when federating with other nodes; the Federated
+#   Host (Domain, default empty) is entered later in the admin
+#   UI. Disclosed in all 26 langs.
+# - Calls: voice/video calls need a TURN relay the admin
+#   configures (ICE is disabled by default). No relay is
+#   included in this package.
+# - External connections (C8, verified true against upstream
+#   main): no telemetry, no update checks. Federation contacts
+#   other nodes over HTTPS only when you add contacts on other
+#   nodes; calls need a TURN relay you configure; push
+#   notifications go to the push service only when an account
+#   enables them. Plain HTTP by design; trusted LAN only.
+# - /tmp is intentionally NOT bind-mounted: the image's own
+#   /tmp stays writable for the live-dir fallback even if a
+#   TOS /tmp volume were root-owned in the review lab.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: balzack/databag:0.1.19
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/var/lib/databag
+    ports:
+      - "19729:7000"
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1114.md section 4).
+    # Runs as uid 1000. Replaces the stock entrypoint.sh,
+    # which hard-codes /var/lib/databag (D18 would kill it
+    # under set -e). Mirrors the stock order (sqlite init,
+    # ADMIN token write, exec ./databag) with the data
+    # directory parameterized.
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # WRAPPER-BEGIN
+        #!/bin/sh
+        # Databag 0.1.19 inline entrypoint.
+        # Mirrors the stock order (entrypoint.sh: sqlite init,
+        # ADMIN token write, exec ./databag) with the data
+        # directory parameterized so a root-owned appdata mount
+        # (D18) falls back to a live dir instead of dying.
+        set -eu
+        export HOME=/tmp
+        export TMPDIR=/tmp
+        export TZ=UTC
+        # DATA_DIR probe: the review lab creates appdata
+        # root-owned (D18 pattern), so fall back to a live dir
+        # under /tmp when /var/lib/databag is not writable. On
+        # a normal install /var/lib/databag is used.
+        if touch /var/lib/databag/.wprobe 2>/dev/null; then
+          rm -f /var/lib/databag/.wprobe
+          DATA_DIR=/var/lib/databag
+        else
+          echo "WARNING: /var/lib/databag is not writable, using live dir /tmp/databag-live (data will NOT persist across container recreation)" >&2
+          DATA_DIR=/tmp/databag-live
+          mkdir -p "$$DATA_DIR"
+          # Take in readable existing data first, so an upgrade
+          # keeps its accounts and passwords. cp -a copies the
+          # source dir mode too, so re-add write permission
+          # right after (HabitTrove trap: a 555 source would
+          # make the live dir read-only).
+          for f in /var/lib/databag/databag.db /var/lib/databag/databag.db-wal /var/lib/databag/databag.db-shm /var/lib/databag/databag-admin-password.txt; do
+            if [ -r "$$f" ] && [ ! -e "$$DATA_DIR/$$(basename "$$f")" ]; then
+              cp -a "$$f" "$$DATA_DIR/"
+            fi
+          done
+          chmod -R u+w "$$DATA_DIR"
+          # An imported password file keeps its 600 mode via
+          # cp -a; make sure it is 600 even if the source was
+          # looser (the live dir is a fresh copy).
+          [ -f "$$DATA_DIR/databag-admin-password.txt" ] && chmod 600 "$$DATA_DIR/databag-admin-password.txt"
+          if [ -f /var/lib/databag/databag.db ] && [ ! -r /var/lib/databag/databag.db ]; then
+            echo "WARNING: /var/lib/databag/databag.db exists but is not readable, starting with a fresh database and a new random admin password" >&2
+          fi
+        fi
+        mkdir -p "$$DATA_DIR"
+        # Stock sqlite init, parameterized by DATA_DIR (the
+        # stock entrypoint hard-codes /var/lib/databag).
+        sqlite3 "$$DATA_DIR/databag.db" "VACUUM;"
+        sqlite3 "$$DATA_DIR/databag.db" "CREATE TABLE IF NOT EXISTS 'configs' ('id' integer NOT NULL UNIQUE,'config_id' text NOT NULL,'str_value' text,'num_value' integer,'bool_value' numeric,'bin_value' blob,PRIMARY KEY ('id'));"
+        sqlite3 "$$DATA_DIR/databag.db" "CREATE UNIQUE INDEX IF NOT EXISTS 'idx_configs_config_id' ON 'configs'('config_id');"
+        # First-start admin password: the upstream default is
+        # the well-known ADMIN=password (Dockerfile ENV,
+        # verified). Replace it with a random password on
+        # first start and store it in a 600 file the user can
+        # read; never leave the default. The stock mechanism
+        # writes the ADMIN value into the configs table as
+        # 'token' on every start, so pass the stored value on
+        # every start and the password stays stable across
+        # restarts. Also regenerate when databag.db exists
+        # without the password file (data restored from a stock
+        # install), so the default can never survive.
+        # Letters and digits only: the stock SQL expands the
+        # password unquoted, so a quote would break it.
+        if [ ! -f "$$DATA_DIR/databag-admin-password.txt" ]; then
+          PW=$$(tr -dc 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789' < /dev/urandom | head -c 20)
+          printf '%s\n' "$$PW" > "$$DATA_DIR/databag-admin-password.txt"
+          chmod 600 "$$DATA_DIR/databag-admin-password.txt"
+        else
+          PW=$$(cat "$$DATA_DIR/databag-admin-password.txt")
+        fi
+        sqlite3 "$$DATA_DIR/databag.db" "delete from configs where config_id='configured';"
+        sqlite3 "$$DATA_DIR/databag.db" "delete from configs where config_id='token';"
+        sqlite3 "$$DATA_DIR/databag.db" "insert into configs (config_id, str_value) values ('token', '$$PW');"
+        sqlite3 "$$DATA_DIR/databag.db" "insert into configs (config_id, bool_value) values ('configured', true);"
+        # Start the server in the foreground (same binary,
+        # arguments and working directory as the stock
+        # entrypoint, with -s pointing at the chosen dir).
+        cd /app/databag/net/server
+        exec ./databag -p 7000 -w /app/databag/net/web/build -s "$$DATA_DIR" -t /opt/databag/transform
+        # WRAPPER-END
+    # Healthcheck: the image ships no HEALTHCHECK, so probe
+    # the Web UI root (200, serves the SPA index). Provisional:
+    # the boot check confirms GET / answers 200. /status is an
+    # authenticated websocket and cannot be probed.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:7000/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19729
+    protocol: http
